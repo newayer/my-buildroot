@@ -311,4 +311,15 @@ define QT5BASE_INSTALL_TARGET_CMDS
 endef
 endif
 
+define QT5BASE_CREATE_571_COMPAT_SYMLINKS
+	cd $(TARGET_DIR)/usr/lib && \
+	ln -sf libQt5Core.so.5.8.0    libQt5Core.so.5.7.1 && \
+	ln -sf libQt5Network.so.5.8.0 libQt5Network.so.5.7.1 && \
+	ln -sf libQt5Test.so.5.8.0    libQt5Test.so.5.7.1 && \
+	ln -sf libQt5Sql.so.5.8.0     libQt5Sql.so.5.7.1 && \
+	ln -sf libQt5Xml.so.5.8.0     libQt5Xml.so.5.7.1
+endef
+
+QT5BASE_POST_INSTALL_TARGET_HOOKS += QT5BASE_CREATE_571_COMPAT_SYMLINKS
+
 $(eval $(generic-package))
