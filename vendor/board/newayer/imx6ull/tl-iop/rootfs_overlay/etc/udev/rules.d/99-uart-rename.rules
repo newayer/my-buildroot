@@ -1,0 +1,9 @@
+# /etc/udev/rules.d/99-uart-rename.rules
+KERNEL=="ttymxc0", SYMLINK+="ttyS8"
+KERNEL=="ttymxc1", SYMLINK+="ttyS1"
+KERNEL=="ttymxc2", SYMLINK+="ttyS2"
+KERNEL=="ttymxc3", SYMLINK+="ttyS3"
+KERNEL=="ttymxc4", SYMLINK+="ttyS4"
+KERNEL=="ttymxc5", SYMLINK+="ttyS5"
+KERNEL=="ttymxc6", SYMLINK+="ttyS6"
+KERNEL=="ttymxc7", SYMLINK+="ttyS7"
