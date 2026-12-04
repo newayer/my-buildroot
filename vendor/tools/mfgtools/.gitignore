@@ -1,0 +1,9 @@
+# mfgtool 烧录镜像由 build.sh 生成，不入库（保留各目录的 readme.txt）
+Profiles/Linux/OS Firmware/files/*.img
+Profiles/Linux/OS Firmware/files/*.imx
+Profiles/Linux/OS Firmware/files/*.dtb
+Profiles/Linux/OS Firmware/files/zImage
+Profiles/Linux/OS Firmware/files/emmc/*
+!Profiles/Linux/OS Firmware/files/emmc/readme.txt
+Profiles/Linux/OS Firmware/files/nand/*
+!Profiles/Linux/OS Firmware/files/nand/readme.txt

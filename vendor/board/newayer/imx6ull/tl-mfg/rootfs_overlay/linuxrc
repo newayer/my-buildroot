@@ -1,0 +1,47 @@
+#!/bin/sh
+#
+# mfgtool 下载固件用的 init
+#
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+
+mount -t sysfs none /sys
+mount -t proc none /proc
+mount -t devtmpfs none /dev
+mount -t tmpfs none /tmp 2>/dev/null
+
+# 1) 等块设备就绪：eMMC 看 mmcblkXboot0/force_ro，NAND 看 /dev/mtd0
+#    否则主机第一条 force_ro 命令会扑空，工具直接退出。
+echo "Waiting for block devices..."
+i=0
+while [ $i -lt 100 ]; do
+	set -- /sys/block/mmcblk*boot0/force_ro
+	[ -e "$1" ] && { echo "eMMC ready ($1)"; break; }
+	[ -e /dev/mtd0 ] && { echo "NAND ready"; break; }
+	i=$((i + 1))
+	sleep 0.1
+done
+[ $i -ge 100 ] && echo "WARNING: block devices not ready after 10s"
+
+# 2) 把 CPU 固定在最低频：下载过程是 CPU/内存密集的，避免 ondemand 在
+#    大块 dd 时升到 528MHz（本板 DCDC 不一定跟得上）。
+GOV=/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
+if [ -w "$GOV" ]; then
+	echo powersave > "$GOV" 2>/dev/null
+	echo "cpufreq: $(cat $GOV 2>/dev/null) @ $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null) kHz"
+fi
+
+# 3) 启动 UTP。
+#    注意：这里故意不 exec —— uuc 作为普通子进程运行，即使它崩溃，
+#    本脚本（PID 1）仍然存活，内核不会 panic，之后还能进 shell 排查。
+cd /root
+echo "Starting UTP"
+uuc
+rc=$?
+echo "!!! uuc exited with status $rc"
+
+# 4) 留一个 shell，方便现场排查（dmesg / 手动 dd / 分区检查）
+echo "Dropping to shell. Useful commands:"
+echo "  dmesg | tail -50"
+echo "  ls -l /fat; ls -l /dev/mmcblk1*"
+echo "  dd if=/fat of=/dev/mmcblk1 bs=1M conv=fsync"
+exec /bin/sh
