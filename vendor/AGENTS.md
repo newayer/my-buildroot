@@ -126,6 +126,23 @@ md5sum <目标>        # 与期望值比对
 
 工作区可能已被改过。对比基线要用 `git show <commit>:<path>`，或者先确认 `git status` 干净。本次曾用被自己改过的文件做对比，得出"两边完全一样"的循环论证。
 
+### B.6 遇到"进程挂死但系统还活着"，**第一件事是开内核检测器**
+
+**这是本项目最大的教训。** 在花时间猜测参数、比对代码、怀疑硬件之前，先把内核的检测机制打开——它们能直接把调用栈打出来，成本只有一次内核重编（几分钟）。
+
+| 检测器 | 配置项 | 作用 |
+|---|---|---|
+| **hung task** | `CONFIG_DETECT_HUNG_TASK` + `DEFAULT_HUNG_TASK_TIMEOUT=30` | 任务在 D 状态超时后打印完整调用栈 |
+| softlockup | `CONFIG_SOFTLOCKUP_DETECTOR` | CPU 长时间不调度 |
+| lockdep | `CONFIG_PROVE_LOCKING` | 锁顺序死锁 |
+| 串口 sysrq | `CONFIG_MAGIC_SYSRQ_SERIAL`（4.14+） | 卡死时发 break 触发 dump |
+
+**不要依赖 `echo w > /proc/sysrq-trigger`** —— 它能用但前提是能拿到 shell；卡死时通常拿不到。**hung task 是内核自动触发，不需要任何用户态配合。**
+
+### B.7 已知问题先搜外部，不要闭门造车
+
+定位到可疑的调用链后，**用英文关键词搜一次**（`gpmi cma_alloc migrate_pages deadlock` 之类）。本次 NAND 死锁在 2019 年就有上游补丁和邮件列表讨论，搜一次就能拿到旁证和修复思路，比反复猜测快得多。
+
 ## 附录 C：典型故障案例（i.MX6ULL 项目，2026-12）
 
 ### C.1 DDR 行地址配置错误导致随机崩溃
@@ -171,6 +188,48 @@ stty -a -F /dev/ttymxc0
 ```
 - 中断计数不增长 → 硬件层收不到数据（RX 引脚/焊接）
 - 计数增长但无反应 → 驱动或终端会话问题
+
+### C.4 NAND(UBIFS) + GPMI Runtime PM 的 CMA 自死锁
+
+**现象**：NAND 根文件系统运行中随机整机挂死。ssh/adb/串口登录全部失效，但内核仍在响应 tty；`ps` 执行会卡住；有时能登录、一旦登录成功就永久正常。
+
+**根因**（hung task 调用栈直接证明）：**自死锁**。
+
+```
+nand_read() 已持有 NAND 全局锁
+  └─ gpmi_select_chip -> gpmi_begin -> __pm_runtime_resume
+      └─ gpmi_runtime_resume -> dma_request_slave_channel
+          └─ mxs_dma_alloc_chan_resources -> arm_dma_alloc
+              └─ cma_alloc -> alloc_contig_range -> migrate_pages
+                  └─ __lock_page        ← 等某个 UBIFS 页
+                      └─ 该页需回读 → nand_read → nand_get_device（同一把锁）
+                          └─ 💀 自己等自己
+```
+
+`getty` 卡在 `nand_get_device`、`daemon-iop.sh` 卡在 `ubifs_tnc_locate` 的 mutex，都是受害者而非循环成员。
+
+**关键点**：`gpmi_runtime_resume()` 每次都调用 `acquire_dma_channels()` 重新申请 DMA 通道（4.9 和 5.4 都一样），每次申请都走 `cma_alloc`。**这让 CMA 分配发生在"NAND 锁已持有"的上下文里**，一旦触发页迁移就可能重入 NAND 读。
+
+**修复**：`drivers/mtd/nand/gpmi-nand/gpmi-nand.c` 的 `init_rpm()` 里加一行：
+
+```c
+pm_runtime_forbid(this->dev);
+```
+
+让 GPMI 常驻、DMA 通道只在 probe 时申请一次。代价是 NAND 控制器时钟不自动关，功耗增加几 mW。
+
+**验证**：反复上电 + 登录 + 文件操作多轮不再复现。
+
+**排查过程中走过的弯路（全部无效）**：
+
+- ❌ 怀疑 EDO 100MHz 时序（降到 80MHz 无效）
+- ❌ 怀疑 UBIFS `max_leb_cnt`（2048→640 无效）
+- ❌ 怀疑 NAND 坏块（U-Boot 和内核的 BBT 完全一致，rootfs 分区无坏块）
+- ❌ 怀疑电平转换芯片（拆掉芯片仍复现）
+- ❌ 怀疑 `logo_reserved`/CMA 大小（改成 16MB 后 CMA 被内核拒绝，只是意外禁用了 CMA）
+- ❌ 怀疑串口硬件（逐字节验证完全准确）
+
+**唯一有效的方法**：开 `CONFIG_DETECT_HUNG_TASK`，一次就拿到确切调用栈。
 
 ## 附录 D：本目录的工程与板卡
 
