@@ -1,0 +1,206 @@
+#!/bin/sh
+#
+# S15expandfs - 首次启动准备 /opt，并扩展 rootfs
+#
+# 放在 udev(S10) 之后执行：首次启动要 ubiformat 整块 free 分区，
+# 会长时间占用 NAND，若排在 udev 之前会让 udevadm settle 超时。
+#
+# eMMC（rootfs 在块设备分区上）：
+#   1) rootfs 的 ext4 在线扩展到占满其分区
+#      （镜像里的文件系统被 resize2fs -M 最小化过）
+#   2) 磁盘上最后一个分区（free）：没有 ext 文件系统就格式化，
+#      有就 resize2fs 扩展到占满分区
+#   3) 挂载到 /opt
+#
+# NAND（rootfs 在 UBI 卷里）：
+#   1) 找到 mtdparts 中名为 free 的 MTD 分区，attach 成 UBI 设备
+#   2) 在其上创建（或复用）名为 opt 的卷，必要时格式化 UBIFS
+#   3) 挂载到 /opt
+#
+# eMMC 的扩展是一次性的，完成后写 /etc/.expandfs_done，之后 /opt 由 fstab 挂载；
+# NAND 的 opt 卷不会自动出现，所以每次启动都会 attach + mount（格式化靠
+# "能不能挂上"来判断，天然幂等）。
+#
+PATH=/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+
+FLAG=/etc/.expandfs_done
+MNT=/opt
+FS=ext4
+
+log() { echo "[expandfs] $*"; }
+
+mounted() { grep -q "[[:space:]]$MNT[[:space:]]" /proc/mounts 2>/dev/null; }
+
+add_fstab() {
+	[ -f /etc/fstab ] || : > /etc/fstab
+	if ! grep -q "[[:space:]]$MNT[[:space:]]" /etc/fstab 2>/dev/null; then
+		printf '%s\t%s\t%s\tdefaults\t0\t2\n' "$1" "$MNT" "$2" >> /etc/fstab
+	fi
+}
+
+# ---------------- NAND：/opt 建在 free MTD 分区的 UBI 卷上 ----------------
+nand_opt() {
+	mtd=$(awk -F: '/"free"/ { gsub(/mtd/, "", $1); print $1; exit }' /proc/mtd)
+	[ -n "$mtd" ] || { log "no MTD partition named free"; return 1; }
+	log "free partition = mtd$mtd"
+
+	dev=""
+	for d in /sys/class/ubi/ubi*; do
+		[ -r "$d/mtd_num" ] || continue
+		[ "$(cat "$d/mtd_num")" = "$mtd" ] && { dev=${d##*/}; break; }
+	done
+
+	if [ -z "$dev" ]; then
+		command -v ubiattach >/dev/null 2>&1 || { log "no ubiattach"; return 1; }
+		log "attach mtd$mtd ..."
+		if ! ubiattach -m "$mtd" >/dev/null 2>&1; then
+			# 空白 MTD 上没有 UBI 的 layout volume，必须先格式化
+			log "mtd$mtd has no UBI layout, formatting ..."
+			command -v ubiformat >/dev/null 2>&1 || { log "no ubiformat"; return 1; }
+			ubiformat -y "/dev/mtd$mtd" >/dev/null 2>&1 || {
+				log "ubiformat /dev/mtd$mtd failed"; return 1; }
+			ubiattach -m "$mtd" >/dev/null 2>&1 || {
+				log "ubiattach mtd$mtd failed after format"; return 1; }
+		fi
+		for d in /sys/class/ubi/ubi*; do
+			[ -r "$d/mtd_num" ] || continue
+			[ "$(cat "$d/mtd_num")" = "$mtd" ] && { dev=${d##*/}; break; }
+		done
+	fi
+	[ -n "$dev" ] || { log "UBI device not found after attach"; return 1; }
+	log "UBI device = $dev"
+
+	vol=""
+	for v in /sys/class/ubi/${dev}_* /sys/class/ubi/${dev}/${dev}_*; do
+		[ -r "$v/name" ] || continue
+		[ "$(cat "$v/name")" = "opt" ] && { vol=${v##*/}; break; }
+	done
+
+	if [ -z "$vol" ]; then
+		command -v ubimkvol >/dev/null 2>&1 || { log "no ubimkvol"; return 1; }
+		log "creating volume opt ..."
+		ubimkvol "/dev/$dev" -N opt -m >/dev/null 2>&1 || { log "ubimkvol failed"; return 1; }
+		vol="${dev}_0"
+	fi
+	log "opt volume = $vol"
+
+	mkdir -p "$MNT"
+	if mounted; then
+		log "$MNT already mounted"
+		return 0
+	fi
+
+	if ! mount -t ubifs "$dev:opt" "$MNT" 2>/dev/null; then
+		log "no UBIFS on opt volume, formatting ..."
+		command -v mkfs.ubifs >/dev/null 2>&1 || { log "no mkfs.ubifs"; return 1; }
+		command -v ubiupdatevol >/dev/null 2>&1 || { log "no ubiupdatevol"; return 1; }
+		leb=$(cat "/sys/class/ubi/$vol/usable_eb_size" 2>/dev/null)
+		bytes=$(cat "/sys/class/ubi/$vol/data_bytes" 2>/dev/null)
+		minio=$(cat "/sys/class/ubi/$dev/min_io_size" 2>/dev/null)
+		[ -n "$leb" ] && [ "$leb" -gt 0 ] 2>/dev/null || { log "cannot read LEB size"; return 1; }
+		[ -n "$minio" ] && [ "$minio" -gt 0 ] 2>/dev/null || minio=2048
+		cnt=$(( ${bytes:-0} / leb ))
+		[ "$cnt" -gt 0 ] || cnt=1
+		mkdir -p /tmp/.optseed
+		if ! mkfs.ubifs -r /tmp/.optseed -m "$minio" -e "$leb" -c "$cnt" \
+				-o /tmp/.opt.ubifs >/dev/null 2>&1; then
+			log "mkfs.ubifs failed (m=$minio e=$leb c=$cnt)"
+			rm -f /tmp/.opt.ubifs
+			return 1
+		fi
+		if ! ubiupdatevol "/dev/$vol" /tmp/.opt.ubifs; then
+			log "ubiupdatevol failed"
+			rm -f /tmp/.opt.ubifs
+			return 1
+		fi
+		rm -f /tmp/.opt.ubifs
+		mount -t ubifs "$dev:opt" "$MNT" || { log "mount $dev:opt failed"; return 1; }
+	fi
+
+	log "mounted $dev:opt on $MNT"
+	return 0
+}
+
+# ---------------- eMMC：rootfs 分区扩展 + free 分区 ----------------
+emmc_opt() {
+	disk=$(echo "$1" | sed 's/p[0-9]*$//')
+	[ "$disk" = "$1" ] && disk=$(echo "$1" | sed 's/[0-9]*$//')
+	[ -b "$disk" ] || { log "invalid disk: $disk"; return 1; }
+
+	log "root device $1 on disk $disk"
+
+	log "resizing rootfs ..."
+	if resize2fs "$1" 2>/dev/null; then
+		log "rootfs resized"
+	else
+		log "rootfs needs no resize"
+	fi
+
+	free_dev=""
+	free_num=0
+	for p in "${disk}"p*; do
+		[ -b "$p" ] || continue
+		n=${p##*p}
+		case "$n" in ''|*[!0-9]*) continue ;; esac
+		if [ "$n" -gt "$free_num" ]; then
+			free_num=$n
+			free_dev=$p
+		fi
+	done
+
+	[ -n "$free_dev" ] || { log "no free partition found"; return 1; }
+	[ "$free_dev" = "$1" ] && { log "free partition is rootfs, skip"; return 1; }
+	log "free partition: $free_dev"
+
+	fstype=""
+	command -v blkid >/dev/null 2>&1 && fstype=$(blkid -o value -s TYPE "$free_dev" 2>/dev/null)
+
+	case "$fstype" in
+	ext2|ext3|ext4|"")
+		if [ -n "$fstype" ] && resize2fs "$free_dev" 2>/dev/null; then
+			log "free partition filesystem resized"
+		else
+			log "free partition has no ext fs, formatting ..."
+			mkfs.$FS -F -L opt "$free_dev" >/dev/null 2>&1 || { log "mkfs failed"; return 1; }
+		fi
+		;;
+	*)
+		log "free partition is $fstype, skip"
+		;;
+	esac
+
+	mkdir -p "$MNT"
+	if ! mounted; then
+		mount "$free_dev" "$MNT" || { log "mount $free_dev failed"; return 1; }
+	fi
+	log "mounted $free_dev on $MNT"
+	add_fstab "$free_dev" "$FS"
+	return 0
+}
+
+# ---------------- main ----------------
+rootdev=$(awk '$2 == "/" { print $1; exit }' /proc/mounts)
+
+# /dev/root 是伪设备名：内核按 root= 挂载后 /proc/mounts 里记的是它，
+# 而不是真实的块设备节点，[ -b ] 判断必然失败。用 cmdline 的 root= 还原。
+if [ "$rootdev" = "/dev/root" ] || [ ! -b "$rootdev" ]; then
+	_cmdline_root=$(sed -n 's/.*[[:space:]]root=\([^[:space:]]*\).*/\1/p' /proc/cmdline)
+	if [ -n "$_cmdline_root" ] && [ -b "$_cmdline_root" ]; then
+		rootdev=$_cmdline_root
+	fi
+fi
+
+if [ -b "$rootdev" ]; then
+	# eMMC：扩展是一次性的，之后 /opt 由 fstab 挂载
+	[ -e "$FLAG" ] && exit 0
+	command -v resize2fs >/dev/null 2>&1 || { log "no resize2fs, skip"; exit 0; }
+	emmc_opt "$rootdev" && : > "$FLAG"
+else
+	# NAND：/opt 所在的 UBI 卷不会自动出现，每次启动都要 attach + mount；
+	#       只有格式化是一次性的（靠"能不能挂上"来判断，天然幂等）
+	log "root $rootdev is not a block device, NAND path"
+	nand_opt || log "NAND /opt setup failed"
+fi
+
+exit 0
