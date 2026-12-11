@@ -34,8 +34,15 @@ fi
 #    注意：这里故意不 exec —— uuc 作为普通子进程运行，即使它崩溃，
 #    本脚本（PID 1）仍然存活，内核不会 panic，之后还能进 shell 排查。
 cd /root
-echo "Starting UTP"
-uuc
+
+if grep -q "tools=mfgtools2" /proc/cmdline; then
+	echo "Starting uuc (MfgTool2 mode)"
+	uuc
+else
+	echo "Starting ufb (UUU mode): "
+	ufb
+fi
+
 rc=$?
 echo "!!! uuc exited with status $rc"
 
