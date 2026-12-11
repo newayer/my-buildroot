@@ -1,6 +1,10 @@
 #!/bin/sh
 
+if grep -q "tools=mfgtools2" /proc/cmdline; then
 NAME=uuc
+else
+NAME=ufb
+fi
 DAEMON=/usr/bin/$NAME
 
 case "$1" in
